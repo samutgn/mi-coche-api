@@ -31,4 +31,3 @@ jobs:
          git config user.email "actions@users.noreply.github.com"
          git commit -am "Actualización automática del servidor"
          git push
-tiene menú contextual
