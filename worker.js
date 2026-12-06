@@ -450,7 +450,9 @@ function mapTelemetry(data) {
   const lock_ts = (() => { const x = Array.isArray(lk) ? (lk.find(d => /ALL/.test(String(d.vehicleDoor || ''))) || lk[0]) : lk; const t = x && Date.parse(x.updateTime); return t || null; })();
   const raw_locks = { doorLockStatus: m.doorLockStatus ?? null, doorStatus: m.doorStatus ?? null, windowStatus: m.windowStatus ?? null, hoodStatus: m.hoodStatus ?? null, alarmStatus: m.alarmStatus ?? null };
   const pos = val('position');
-  const loc = pos && pos.location && pos.location.lat != null ? { lat: +pos.location.lat, lon: +pos.location.lon } : null;
+  // Ford a veces manda 0,0 (sin fix de GPS al arrancar): eso no es una posición, se descarta
+  const loc = pos && pos.location && pos.location.lat != null && !(Math.abs(+pos.location.lat) < 0.01 && Math.abs(+pos.location.lon) < 0.01)
+    && Math.abs(+pos.location.lat) <= 90 && Math.abs(+pos.location.lon) <= 180 ? { lat: +pos.location.lat, lon: +pos.location.lon } : null;
   // En cambio manual Ford solo informa la marcha atrás y se queda la última lectura: si es más vieja que el arranque, no vale.
   const gUpd = m.gearLeverPosition && m.gearLeverPosition.updateTime ? Date.parse(m.gearLeverPosition.updateTime) : 0;
   const iUpd = m.ignitionStatus && m.ignitionStatus.updateTime ? Date.parse(m.ignitionStatus.updateTime) : 0;
@@ -787,7 +789,7 @@ function processCar(db, st, c, opts = {}) {
       if (c.tyres && !c.track && (c.coolant_c ?? c.oil_c ?? 99) < 45) st.coldTyres = { ts: c.data_ts || c.ts, ...c.tyres };
       st.trip = {
         start_ts: c.data_ts && c.data_ts < c.ts ? c.data_ts : c.ts, start_odo: c.odometer_km, start_fuel: c.fuel_pct, start_oil: c.oil_c ?? c.coolant_c,
-        start: c.location ? [c.location.lat, c.location.lon] : null, track: !!c.track,
+        start: c.location ? [c.location.lat, c.location.lon] : null, track: !!c.track && !c.track.auto,   // solo el modo circuito puesto a mano; el automático (aparcado dentro) se decide por el recorrido
         pts: [], n: 0, spd: 0, thr: 0, hi: 0, max_speed: 0, max_rpm: 0, max_oil: 0, warm: false, moving: 0, last_dts: 0
       };
     }
@@ -851,7 +853,7 @@ function processCar(db, st, c, opts = {}) {
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .bind(t.start_ts, t.end_ts, t.start_odo, endOdo, km, dur, Math.round(km / (dur / 3600)), noLive ? null : t.max_speed,
           noLive ? null : t.max_rpm, Math.max(t.max_oil, c.oil_c ?? c.coolant_c ?? 0), noLive ? null : Math.round(t.thr / Math.max(1, t.n)), noLive ? null : Math.round((t.hi / Math.max(1, t.n)) * 100), round(usedL, 2),
-          t.start?.[0] ?? null, t.start?.[1] ?? null, end?.[0] ?? null, end?.[1] ?? null, JSON.stringify(pts), sess.track ? 1 : 0, sess.circuit));
+          t.start?.[0] ?? pts[0]?.[0] ?? null, t.start?.[1] ?? pts[0]?.[1] ?? null, end?.[0] ?? null, end?.[1] ?? null, JSON.stringify(pts), sess.track ? 1 : 0, sess.circuit));
     }
     st.trip = null;
     if (c.location) st.parked = { ts: c.ts, lat: c.location.lat, lon: c.location.lon };
@@ -2509,12 +2511,32 @@ async function outings(env, id) {
   const price = await priceFinder(env);
   const groups = [];
   let cur = null;
-  for (const t of results) {
+  // Un trayecto corto pegado a la escapada (menos de 3 h entre medias y sin pasar por casa) también es parte de ella:
+  // p. ej. salir de casa, parar a recoger a alguien y luego hacer el viaje largo.
+  const LINK_MS = 3 * 3600e3, atHome = q => q && away(q[0], q[1]) < 1;
+  const used = new Set();
+  for (let i = 0; i < results.length; i++) {
+    const t = results[i];
     const pts = JSON.parse(t.points || '[]');
     let far = 0, farPt = null;
     for (const q of pts) { const d = away(q[0], q[1]); if (d > far) { far = d; farPt = q; } }
-    if (far < FAR_KM) { cur = null; continue; }
-    if (!cur || t.start_ts - cur.end_ts > 30 * 3600e3) { cur = { trips: [], far: 0 }; groups.push(cur); }
+    if (far < FAR_KM) {
+      if (cur && t.start_ts - cur.end_ts < LINK_MS && !atHome(pts[0])) { cur.trips.push({ ...t, pts }); cur.end_ts = t.end_ts; used.add(t.id); if (atHome(pts[pts.length - 1])) cur = null; continue; }
+      cur = null; continue;
+    }
+    if (!cur || t.start_ts - cur.end_ts > 30 * 3600e3) {
+      cur = { trips: [], far: 0 }; groups.push(cur);
+      // trayectos cortos justo antes (sin haber vuelto a casa)
+      let nextStart = t.start_ts;
+      for (let j = i - 1; j >= 0; j--) {
+        const pv = results[j]; if (used.has(pv.id)) break;
+        const pp = JSON.parse(pv.points || '[]');
+        if (!pp.length || nextStart - pv.end_ts > LINK_MS || atHome(pp[pp.length - 1])) break;
+        cur.trips.unshift({ ...pv, pts: pp }); used.add(pv.id); nextStart = pv.start_ts;
+        if (atHome(pp[0])) break;
+      }
+    }
+    used.add(t.id);
     cur.trips.push({ ...t, pts });
     cur.end_ts = t.end_ts;
     if (far > cur.far) { cur.far = far; cur.farPt = farPt; }
@@ -2533,7 +2555,7 @@ async function outings(env, id) {
     const o = { id: first.id, start_ts: first.start_ts, end_ts: last.end_ts, trips: g.trips.length, km: round(km, 0),
       drive_s: g.trips.reduce((a, t) => a + (t.duration_s || 0), 0), fuel_l: round(fuel, 1), cost_eur: round(cost, 2),
       l100: km ? round(fuel / km * 100, 1) : null, far_km: Math.round(g.far), place, town, max_alt: maxAlt, up: maxAlt != null ? up : null,
-      top_speed: Math.max(...g.trips.map(t => t.max_speed || 0)) || null };
+      top_speed: Math.max(...g.trips.map(t => t.max_speed || 0)) || null, ids: g.trips.map(t => t.id) };
     if (id && o.id === id) {
       o.list = g.trips.map(t => ({ id: t.id, start_ts: t.start_ts, end_ts: t.end_ts, km: t.km, track: t.track, circuit: t.circuit,
         legs: (() => { try { const p = t.path ? JSON.parse(t.path) : null; if (p && p.legs) return p.legs.map(l => l.c); } catch (e) {} return [t.pts.map(q => [q[0], q[1]])]; })() }));
@@ -2652,6 +2674,18 @@ async function fixMaxSpeed(env, t) {
 }
 
 async function pathBackfill(env) {
+  if (!(await env.DB.prepare("SELECT 1 FROM kv WHERE k = 'nullisland_v1'").first())) { // viajes con un punto 0,0 de Ford
+    const { results } = await env.DB.prepare("SELECT id, points FROM trips WHERE points LIKE '%[0,0,%'").all();
+    for (const x of results) {
+      let pts; try { pts = JSON.parse(x.points || '[]'); } catch (e) { continue; }
+      const ok = pts.filter(p => !(Math.abs(p[0]) < 0.01 && Math.abs(p[1]) < 0.01));
+      if (!ok.length || ok.length === pts.length) continue;
+      await env.DB.prepare('UPDATE trips SET points = ?, start_lat = ?, start_lon = ?, end_lat = ?, end_lon = ?, path = NULL, elev = NULL WHERE id = ?')
+        .bind(JSON.stringify(ok), ok[0][0], ok[0][1], ok[ok.length - 1][0], ok[ok.length - 1][1], x.id).run();
+    }
+    await env.DB.prepare("UPDATE snapshots SET data = json_remove(data, '$.location') WHERE abs(json_extract(data, '$.location.lat')) < 0.01 AND abs(json_extract(data, '$.location.lon')) < 0.01").run();
+    await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('nullisland_v1', '1')").run();
+  }
   if (!(await env.DB.prepare("SELECT 1 FROM kv WHERE k = 'maxfix_v1'").first())) {
     const { results } = await env.DB.prepare('SELECT id, points, max_speed FROM trips WHERE COALESCE(track, 0) = 0').all();
     for (const x of results) await fixMaxSpeed(env, x);
