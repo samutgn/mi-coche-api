@@ -131,6 +131,17 @@ const APP = {
       if (m === 'GET' && p === '/api/car-config') return json(await carConfig(env));
       if (m === 'POST' && p === '/api/car-config') return json(await setCarConfig(env, await req.json()));
       if (m === 'GET' && p === '/api/month') return json(await monthSummary(env, url.searchParams.get('m')));
+      if (m === 'GET' && p === '/api/year') return json(await yearSummary(env, url.searchParams.get('y')));
+      if (m === 'GET' && /^\/api\/trips\/\d+\/coach$/.test(p)) return json(await coachTrip(env, Number(p.split('/')[3]), url.searchParams.get('regen') === '1'));
+      if (m === 'GET' && p === '/api/coach') return json(await coachTrend(env));
+      if (m === 'POST' && p === '/api/maintenance/invoice') return json(await readInvoice(env, await req.json()));
+      if (m === 'POST' && p === '/api/maintenance/done') return json(await maintDone(env, await req.json()));
+      if (m === 'POST' && p === '/api/explain') return json(await explainAlert(env, await req.json()));
+      if (m === 'POST' && p === '/api/transcribe') return json(await transcribe(env, await req.json()));
+      if (m === 'GET' && p === '/api/drive-now') return json(await driveNow(env));
+      if (m === 'GET' && p === '/api/forecast') return json(await forecast(env));
+      if (m === 'GET' && p === '/api/selfcheck') return json((await kvJson(env, 'selfcheck')) || { runs: [] });
+      if (m === 'POST' && p === '/api/selfcheck') return json(await selfCheck(env, true));
       if (m === 'GET' && p === '/api/backups') return json(await listBackups(env));
       if (m === 'GET' && p.startsWith('/api/backups/')) return json(await getBackup(env, decodeURIComponent(p.slice(13))));
       if (m === 'GET' && p === '/api/expenses') return json(await listExpenses(env, url.searchParams.get('year')));
@@ -233,6 +244,7 @@ const APP = {
     try { await weeklyPush(env, event.scheduledTime); } catch (e) { console.error('semanal', e); }
     try { await outingPush(env); } catch (e) { console.error('escapada', e); }
     try { await homeTripPush(env); } catch (e) { console.error('vuelta a casa', e); }
+    try { await selfCheckNightly(env, event.scheduledTime); } catch (e) { console.error('revisión automática', e); }
     try { if (!(await env.DB.prepare("SELECT 1 FROM kv WHERE k = 'radii_v1'").first())) { await learnPlaceRadii(env); await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('radii_v1', '1')").run(); } } catch (e) { console.error('radios', e); }
     try { await flushQuietQueue(env); } catch (e) { console.error('cola avisos', e); }
     try { // color del coche: se pregunta a Ford si aún no se sabe (como mucho cada 6 h)
@@ -914,7 +926,7 @@ function processCar(db, st, c, opts = {}) {
   } else st.unlockedSince = null;
   if (c.track) for (const k in cur) if (k.startsWith('tyre_')) delete cur[k];
   for (const k in cur) {
-    if (!st.alerts.includes(k)) notes.push({ title: CAR_LABEL, body: cur[k], url: '#estado', tag: k });
+    if (!st.alerts.includes(k)) notes.push({ title: CAR_LABEL, body: cur[k], url: '#estado', tag: k, explain: true });
   }
   st.alerts = Object.keys(cur);
   return { stmts, notes };
@@ -999,7 +1011,11 @@ async function ingest(env, car, st) {
     try { await applyPump(env, nr.ts, nr.pump); await env.DB.prepare("DELETE FROM kv WHERE k = 'pending_pump'").run(); }
     catch (e) { console.error('foto surtidor', e); }
   }
-  for (const n of notes) await sendPushAll(env, n);
+  for (const n of notes) {
+    // Aviso nuevo del coche: se le añade qué hacer, escrito por la IA (se guarda para la próxima vez)
+    if (n.explain) { try { const x = await explainAlert(env, { text: n.body }); if (x && x.short) n.body += ' — ' + x.short; } catch (e) {} delete n.explain; }
+    await sendPushAll(env, n);
+  }
 }
 
 function titleCase(t) { return String(t || '').toLowerCase().replace(/(^|[\s-])\p{L}/gu, m => m.toUpperCase()); }
@@ -1030,6 +1046,12 @@ async function daily(env, when) {
       const ms = await monthSummary(env, prev);
       if (ms.trips) await sendPushAll(env, { title: '📊 Resumen de ' + ms.label, body: ms.text, url: '#viajes', tag: 'month' });
     } catch (e) { console.error('mensual', e); }
+    if (local.getUTCMonth() === 0) {
+      try {
+        const ys = await yearSummary(env, String(local.getUTCFullYear() - 1));
+        if (ys.km) await sendPushAll(env, { title: `🏁 Tu ${ys.year} con el coche`, body: ys.text, url: '#datos', tag: 'year' });
+      } catch (e) { console.error('anual', e); }
+    }
   }
   // Fechas (ITV, seguro, impuesto): a 30, 7 y 1 días y el mismo día
   try {
@@ -1109,6 +1131,7 @@ async function prepare(env) {
   try { await db.prepare('ALTER TABLE refuels ADD COLUMN fuel TEXT').run(); } catch (e) { /* ya existe */ }
   try { await db.prepare('ALTER TABLE trips ADD COLUMN elev TEXT').run(); } catch (e) { /* ya existe */ }
   try { await db.prepare('ALTER TABLE trips ADD COLUMN path TEXT').run(); } catch (e) { /* ya existe */ }
+  try { await db.prepare('ALTER TABLE trips ADD COLUMN ghost INTEGER DEFAULT 0').run(); } catch (e) { /* ya existe */ }
   await db.prepare('CREATE TABLE IF NOT EXISTS geo (k TEXT PRIMARY KEY, name TEXT, at INTEGER)').run();
   const mc = await db.prepare('SELECT COUNT(*) AS n FROM maintenance').first();
   if (!mc.n) {
@@ -1839,6 +1862,7 @@ async function carContext(env) {
   });
   await safe('Precio de la gasolina en tu gasolinera favorita', async () => { const x = await refuelAdvice(env); const { days, ...rest } = x; return JSON.stringify(rest); });
   await safe('Escapadas', async () => (await outings(env)).outings.map(o => `${dEs(o.start_ts).slice(0, 10)} ${o.town || o.place}: ${o.km} km, ${round(o.drive_s / 3600, 1)} h, ${o.cost_eur} €, ${o.l100} l/100, altura máx ${o.max_alt ?? '?'} m`).join('\n'));
+  await safe('Revisión automática', async () => { const sc = await kvJson(env, 'selfcheck'); const r0 = sc && sc.runs && sc.runs[0]; return r0 ? [...r0.fixed.map(x => 'corregido: ' + x.msg), ...r0.needs.map(x => 'pendiente: ' + x.msg)].join('\n') || 'todo en orden' : 'sin datos'; });
   await safe('Taller', async () => (await listMaint(env)).items.map(i => `${i.name}: ${i.status || 'sin configurar'}${i.last_date ? ', último ' + i.last_date + (i.last_km ? ' a ' + i.last_km + ' km' : '') : ''}${i.eta ? ', toca ~' + i.eta : ''}${i.oil_km_left != null ? ', faltan ~' + i.oil_km_left + ' km' : ''}`).join('\n'));
   await safe('Neumáticos', async () => { const t = await getTyreSet(env); return t && t.model ? `${t.model} ${t.size || ''}, montados ${t.mounted_date || '?'} a ${t.mounted_km ?? '?'} km, ${t.km ?? '?'} km hechos (${t.track_km} km en ${t.track_days} días de circuito), rotar en ${t.rotate_in_km ?? '?'} km, quedan ~${t.left_km ?? '?'} km${t.eta ? ' (hacia ' + t.eta + ')' : ''}${t.tread_now ? ', dibujo estimado ahora ' + JSON.stringify(t.tread_now) + ' mm' : ''}${t.cold ? ', últimas presiones en frío ' + JSON.stringify(t.cold) : ''}, presiones de diario ${JSON.stringify(await getTyrePrefs(env))}` : null; });
   await safe('Gastos del año', async () => { const e = await listExpenses(env, new Date().getFullYear()); return `Total ${e.total} € (${JSON.stringify(e.by_cat)}), ${e.km} km, ${e.eur_km ?? '?'} €/km` ; });
@@ -1917,6 +1941,68 @@ async function monthStats(env, ym) {
   return { ym, label: MESES[m - 1] + ' ' + y, trips: t.n || 0, km: round(t.km || 0, 0), hours: round((t.s || 0) / 3600, 1), fuel_l: round(t.l || 0, 1),
     l100: t.km > 50 ? round(t.l / t.km * 100, 1) : null, vmax: t.vmax, track: t.track || 0, refuels: r.n || 0, refuel_l: round(r.l || 0, 1), fuel_eur: round(r.eur || 0, 2), other_eur: round(e, 2) };
 }
+// Trayectos que Ford no mandó: si el cuentakilómetros salta 3 km o más entre dos viajes, se apunta un "trayecto sin datos"
+// entre el final de uno y el principio del otro, para que los km y la gasolina del mes y del año cuadren con el coche
+async function ghostFill(env) {
+  const { results } = await env.DB.prepare(`SELECT a.end_ts ae, a.end_odo ao, a.end_lat alat, a.end_lon alon, b.start_ts bs, b.start_odo bo, b.start_lat blat, b.start_lon blon
+    FROM trips a JOIN trips b ON b.id = (SELECT id FROM trips c WHERE c.start_ts > a.start_ts ORDER BY start_ts LIMIT 1)
+    WHERE b.start_odo - a.end_odo >= 3 AND a.end_lat IS NOT NULL AND b.start_lat IS NOT NULL`).all();
+  if (!results.length) return 0;
+  const fm = await kvJson(env, 'fuel_model');
+  const base = fm && fm.base > 3 && fm.base < 20 ? fm.base : 7.5;
+  for (const g of results) {
+    const km = round(g.bo - g.ao, 1);
+    const s0 = Math.max(g.ae + 60e3, g.bs - 180e3), s1 = Math.max(s0 + 1e3, g.bs - 60e3);
+    await env.DB.prepare(`INSERT INTO trips (start_ts, end_ts, start_odo, end_odo, km, duration_s, avg_speed, max_speed, fuel_used_l,
+      start_lat, start_lon, end_lat, end_lon, points, track, ghost) VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, 0, 1)`)
+      .bind(s0, s1, g.ao, g.bo, km, round(km * base * 1.05 / 100, 2), g.alat, g.alon, g.blat, g.blon,
+        JSON.stringify([[g.alat, g.alon, 0, s0], [g.blat, g.blon, 0, s1]])).run();
+  }
+  return results.length;
+}
+
+// El año en el coche: km, gasolina, gastos, escapadas y lo mejor y lo peor
+async function yearSummary(env, y) {
+  const nowL = new Date(Date.now() + tzOff(Date.now()));
+  const year = /^\d{4}$/.test(y || '') ? Number(y) : nowL.getUTCFullYear();
+  const ta = Date.UTC(year, 0, 1) - 3600e3, tb = Date.UTC(year + 1, 0, 1) - 3600e3;
+  const { results: tr } = await env.DB.prepare('SELECT id, start_ts, km, duration_s, fuel_used_l, max_speed, track, ghost, points FROM trips WHERE start_ts >= ? AND start_ts < ? ORDER BY start_ts').bind(ta, tb).all();
+  const price = await priceFinder(env);
+  const km = round(tr.reduce((a, t) => a + (t.km || 0), 0), 0);
+  const litres = round(tr.reduce((a, t) => a + (t.fuel_used_l || 0), 0), 1);
+  const fuelEur = round(tr.reduce((a, t) => a + (t.fuel_used_l || 0) * price(t.start_ts), 0), 2);
+  const days = new Set(tr.filter(t => !t.ghost).map(t => new Date(t.start_ts + tzOff(t.start_ts)).toISOString().slice(0, 10))).size;
+  const driveH = round(tr.reduce((a, t) => a + (t.duration_s || 0), 0) / 3600, 0);
+  const real = tr.filter(t => !t.ghost && !t.track && t.km >= 10 && t.fuel_used_l > 0).map(t => ({ id: t.id, ts: t.start_ts, km: t.km, l100: round(t.fuel_used_l / t.km * 100, 1) }));
+  const best = real.length ? real.reduce((a, b) => b.l100 < a.l100 ? b : a) : null, worst = real.length ? real.reduce((a, b) => b.l100 > a.l100 ? b : a) : null;
+  const longest = tr.filter(t => !t.ghost).reduce((a, b) => !a || b.km > a.km ? b : a, null);
+  const { results: rf } = await env.DB.prepare('SELECT * FROM refuels WHERE ts >= ? AND ts < ?').bind(ta, tb).all();
+  const rfEur = round(rf.reduce((a, r) => a + (r.price_total || 0), 0), 2), rfL = round(rf.reduce((a, r) => a + (r.litres || 0), 0), 1);
+  const priced = rf.map(r => ({ ...r, pl: r.price_total && r.litres ? r.price_total / r.litres : r.price_l })).filter(r => r.pl);
+  const cheapest = priced.length ? priced.reduce((a, b) => b.pl < a.pl ? b : a) : null;
+  let saved = null;
+  try { const g = await getRefuels(env); saved = g.savings && new Date().getUTCFullYear() === year ? g.savings.year_eur : null; } catch (e) {}
+  const exp = (await rawExpenses(env)).filter(e => String(e.date || '').startsWith(String(year)));
+  const expEur = round(exp.reduce((a, e) => a + (Number(e.eur) || 0), 0), 2);
+  let outs = [];
+  try { outs = (await outings(env)).outings.filter(o => o.start_ts >= ta && o.start_ts < tb); } catch (e) {}
+  const total = round((rfEur || fuelEur) + expEur, 2);
+  const o = { year, km, litres, l100: km ? round(litres / km * 100, 1) : null, fuel_eur: fuelEur, refuels: rf.length, refuel_eur: rfEur, refuel_l: rfL,
+    cheapest: cheapest ? { price: round(cheapest.pl, 3), station: cheapest.station, ts: cheapest.ts } : null, saved_eur: saved,
+    expenses_eur: expEur, total_eur: total, eur_km: km ? round(total / km * 100, 1) : null, trips: tr.filter(t => !t.ghost).length, days, drive_h: driveH,
+    best, worst, longest: longest ? { id: longest.id, km: longest.km, ts: longest.start_ts } : null,
+    outings: outs.map(x => ({ id: x.id, name: x.town || x.place || null, km: x.km, start_ts: x.start_ts })),
+    track_days: new Set(tr.filter(t => t.track).map(t => new Date(t.start_ts).toISOString().slice(0, 10))).size,
+    ghost_km: round(tr.filter(t => t.ghost).reduce((a, t) => a + t.km, 0), 0) };
+  const parts = [`${fmt(km)} km en ${fmt(o.trips)} viajes (${fmt(days)} días al volante)`];
+  if (o.l100) parts.push(`media ${fmt(o.l100, 1)} l/100`);
+  parts.push(`${fmt(total, 0)} € en total (${fmt(o.eur_km, 1)} cént./km)`);
+  if (outs.length) parts.push(`${outs.length} escapada${outs.length > 1 ? 's' : ''}`);
+  if (saved > 0) parts.push(`${fmt(saved, 0)} € ahorrados repostando barato`);
+  o.text = parts.join(' · ') + '.';
+  return o;
+}
+
 async function monthSummary(env, ym) {
   const now = new Date(Date.now() + tzOff(Date.now()));
   ym = /^\d{4}-\d{2}$/.test(ym || '') ? ym : now.toISOString().slice(0, 7);
@@ -2065,7 +2151,7 @@ async function engineStats(env, days) {
 async function listTrips(env, limit) {
   const { results } = await env.DB.prepare(
     `SELECT id, start_ts, end_ts, km, duration_s, avg_speed, max_speed, max_rpm, max_oil, avg_throttle, rpm_high_pct, fuel_used_l,
-     track, circuit, points FROM trips ORDER BY start_ts DESC LIMIT ?`
+     track, circuit, ghost, points FROM trips ORDER BY start_ts DESC LIMIT ?`
   ).bind(limit).all();
   const price = await priceFinder(env);
   const places = await getPlaces(env);
@@ -2971,7 +3057,328 @@ async function fixMaxSpeed(env, t) {
   if (m > (t.max_speed || 0) && m < 260) await env.DB.prepare('UPDATE trips SET max_speed = ? WHERE id = ?').bind(m, t.id).run();
 }
 
+// ---------- Revisión automática ----------
+// Cada noche (y con el botón de Ajustes) la app repasa sus propios datos como se haría a mano: corrige sola lo que
+// sabe corregir, vuelve a aprender lo que depende de tus datos y deja apuntado lo que necesita que lo mires tú.
+// La IA resume la noche en una frase. Nada se borra: solo se recalcula.
+async function selfCheckNightly(env, when) {
+  const local = new Date(when + tzOff(when));
+  if (!(await env.DB.prepare("SELECT 1 FROM kv WHERE k = 'selfcheck'").first())) { await selfCheck(env, false); return; }   // la primera, en cuanto se publica
+  if (local.getUTCHours() !== 4) return;
+  const day = local.toISOString().slice(0, 10);
+  const done = await env.DB.prepare("SELECT v FROM kv WHERE k = 'selfcheck_day'").first();
+  if (done && done.v === day) return;
+  await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('selfcheck_day', ?)").bind(day).run();
+  await selfCheck(env, false);
+}
+async function selfCheck(env, manual) {
+  const fixed = [], needs = [], learned = [];
+  const D = 864e5, now = Date.now();
+  const once = async key => { const k = 'sc_' + key; if (await env.DB.prepare('SELECT 1 FROM kv WHERE k = ?').bind(k).first()) return false; await env.DB.prepare('INSERT OR REPLACE INTO kv VALUES (?, ?)').bind(k, String(now)).run(); return true; };
+  const { results: nums } = await env.DB.prepare('SELECT id, ROW_NUMBER() OVER (ORDER BY start_ts) n FROM trips').all();
+  const num = Object.fromEntries(nums.map(x => [x.id, x.n]));
+  const { results: tr } = await env.DB.prepare('SELECT id, start_ts, end_ts, km, fuel_used_l, max_speed, track, ghost, points, path, start_odo, end_odo FROM trips WHERE start_ts > ? ORDER BY start_ts').bind(now - 120 * D).all();
+  let resmooth = false;
+  for (let i = 0; i < tr.length; i++) {
+    const t = tr[i];
+    if (t.track || t.ghost) continue;
+    // 1. Mapa que no cuadra con el cuentakilómetros → se rehace (una vez por viaje)
+    let pk = null; try { pk = t.path ? JSON.parse(t.path).km : null; } catch (e) {}
+    if (pk != null && t.km >= 5 && (pk > t.km * 1.15 + 1.5 || pk < t.km * 0.8 - 1) && await once('path_' + t.id)) {
+      await env.DB.prepare('UPDATE trips SET path = NULL WHERE id = ?').bind(t.id).run();
+      await env.DB.prepare('DELETE FROM kv WHERE k = ?').bind('nopath_' + t.id).run();
+      fixed.push({ kind: 'mapa', trip: t.id, msg: `Ruta del viaje #${num[t.id]} rehecha: el mapa daba ${fmt(pk, 1)} km y el coche ${fmt(t.km)}` });
+    }
+    // 2. Posición vieja al arrancar
+    let pts = null; try { pts = JSON.parse(t.points || '[]'); } catch (e) {}
+    if (pts && pts.length > 2) {
+      const ok = dropStaleStart(pts.slice());
+      if (ok.length < pts.length) {
+        await env.DB.prepare('UPDATE trips SET points = ?, start_lat = ?, start_lon = ?, path = NULL, elev = NULL WHERE id = ?').bind(JSON.stringify(ok), ok[0][0], ok[0][1], t.id).run();
+        fixed.push({ kind: 'gps', trip: t.id, msg: `Viaje #${num[t.id]}: quitada una posición vieja del arranque` });
+      }
+    }
+    // 3. Velocidad punta imposible
+    if (t.max_speed > 220) {
+      const m = pts ? segMaxSpeed(pts) : 0;
+      await env.DB.prepare('UPDATE trips SET max_speed = ? WHERE id = ?').bind(m > 0 && m < 220 ? m : null, t.id).run();
+      fixed.push({ kind: 'velocidad', trip: t.id, msg: `Viaje #${num[t.id]}: punta de ${t.max_speed} km/h descartada` });
+    }
+    // 4. Consumo imposible → se vuelve a repartir la gasolina
+    const l100 = t.km >= 5 && t.fuel_used_l > 0 ? t.fuel_used_l / t.km * 100 : null;
+    if (l100 != null && (l100 < 3.5 || l100 > 22) && await once('fuel_' + t.id)) {
+      resmooth = true;
+      fixed.push({ kind: 'consumo', trip: t.id, msg: `Viaje #${num[t.id]}: ${fmt(l100, 1)} l/100 no es creíble, se vuelve a repartir la gasolina` });
+    }
+    // 5. Viajes que se pisan en el tiempo (no se toca: se avisa)
+    const nx = tr[i + 1];
+    if (nx && !nx.ghost && nx.start_ts < t.end_ts - 60e3 && await once('overlap_' + t.id)) needs.push({ kind: 'solape', trip: t.id, msg: `Los viajes #${num[t.id]} y #${num[nx.id]} se solapan en el tiempo` });
+  }
+  // 6. Km que el coche no mandó
+  try { const g = await ghostFill(env); if (g) fixed.push({ kind: 'sin datos', msg: `${g} trayecto${g > 1 ? 's' : ''} sin datos apuntado${g > 1 ? 's' : ''} para que cuadren los km` }); } catch (e) {}
+  // 7. Rutas que fallaron hace tiempo: se reintentan
+  const { results: np } = await env.DB.prepare("SELECT k FROM kv WHERE k LIKE 'nopath_%'").all();
+  if (np.length) needs.push({ kind: 'mapa', msg: `${np.length} viaje${np.length > 1 ? 's' : ''} sin ruta en el mapa (se reintenta solo)` });
+  // 8. Repostajes sin precio
+  const { results: rf } = await env.DB.prepare('SELECT ts, station FROM refuels WHERE (price_total IS NULL OR price_total = 0) AND ts < ? AND ts > ?').bind(now - D, now - 60 * D).all();
+  for (const x of rf) needs.push({ kind: 'repostaje', msg: `Falta el precio del repostaje del ${new Date(x.ts + tzOff(x.ts)).toISOString().slice(0, 10).split('-').reverse().join('/')}${x.station ? ' en ' + x.station : ''}` });
+  // 9. Precios del Ministerio viejos
+  try { const c = await kvJson(env, 'fuel_cache_43'); const fd = c && minDate(c.date); if (fd && now - fd > 2 * D) needs.push({ kind: 'precios', msg: `Los precios de gasolineras son del ${String(c.date).slice(0, 10)}: el Ministerio no responde` }); } catch (e) {}
+  // 10. Reaprender: consumo (si hay viajes nuevos o algo raro), radios de lugares y relaciones de marchas
+  const lastLearn = await kvJson(env, 'fuel_model');
+  if (resmooth || !lastLearn || now - lastLearn.at > 7 * D) {
+    await env.DB.prepare("DELETE FROM kv WHERE k IN ('fm_n', 'smooth_last')").run();   // el próximo minuto lo recalcula todo
+    learned.push('consumo de tus depósitos');
+  }
+  try { await learnPlaceRadii(env); learned.push('radio de tus lugares'); } catch (e) {}
+  try { const ct = await coachTrend(env); if (ct.score != null) learned.push('nota de conducción (' + ct.score + '/100 esta semana)'); } catch (e) { console.error('coach', e); }
+  // Resumen con IA (si falla, uno sencillo)
+  let ai = null;
+  if (fixed.length || needs.length) {
+    ai = await aiText(env, [
+      { role: 'system', content: 'Eres la app del coche del usuario. Resume en una o dos frases cortas, en español, lo que has revisado y corregido esta noche. Sin saludos ni emojis. No inventes nada que no esté en la lista.' },
+      { role: 'user', content: 'Corregido:\n' + (fixed.map(x => '- ' + x.msg).join('\n') || '- nada') + '\nPendiente del usuario:\n' + (needs.map(x => '- ' + x.msg).join('\n') || '- nada') }
+    ], 160).catch(() => null);
+  }
+  const run = { ts: now, manual: !!manual, fixed, needs, learned, ai: ai || (fixed.length || needs.length ? `${fixed.length} corrección${fixed.length === 1 ? '' : 'es'} automática${fixed.length === 1 ? '' : 's'}${needs.length ? ` y ${needs.length} cosa${needs.length > 1 ? 's' : ''} para que mires` : ''}.` : 'Todo en orden.') };
+  const prev = (await kvJson(env, 'selfcheck')) || { runs: [] };
+  const out = { runs: [run, ...prev.runs].slice(0, 30) };
+  await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('selfcheck', ?)").bind(JSON.stringify(out)).run();
+  // Aviso solo si hay algo que necesite al usuario y no se había avisado ya
+  const newNeeds = needs.filter(x => x.kind !== 'mapa');
+  if (!manual && newNeeds.length) {
+    const key = newNeeds.map(x => x.msg).join('|');
+    const pv = await env.DB.prepare("SELECT v FROM kv WHERE k = 'selfcheck_needs'").first();
+    if (!pv || pv.v !== key) {
+      await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('selfcheck_needs', ?)").bind(key).run();
+      await sendPushAll(env, { title: '🔧 La app necesita que mires algo', body: newNeeds.map(x => x.msg).join(' · '), url: '#ajustes', tag: 'selfcheck' });
+    }
+  }
+  return out;
+}
+
+// ---------- IA: coach, facturas, avisos, voz, destino y previsión ----------
+const aiJson = txt => { const m = String(txt || '').match(/\{[\s\S]*\}/); try { return m ? JSON.parse(m[0]) : null; } catch (e) { return null; } };
+async function aiVision(env, prompt, img, max = 600) {
+  for (const model of ['@cf/meta/llama-4-scout-17b-16e-instruct', '@cf/google/gemma-4-26b-a4b-it']) {
+    try {
+      const out = await env.AI.run(model, { messages: [{ role: 'user', content: [{ type: 'text', text: prompt }, { type: 'image_url', image_url: { url: img } }] }], max_tokens: max, temperature: 0 });
+      const r = out?.response ?? out?.choices?.[0]?.message?.content ?? out;
+      const txt = typeof r === 'string' ? r : JSON.stringify(r);
+      if (/\{/.test(txt)) return txt;
+    } catch (e) { console.error('ai ' + model, e); }
+  }
+  return null;
+}
+
+// Coach de conducción: datos medidos del viaje → nota de 0 a 100 y 2-3 consejos concretos escritos por la IA
+async function coachFacts(env, t) {
+  const { series, stats } = await tripSeries(env, t);
+  const mv = series.filter(p => p.spd > 0);
+  if (mv.length < 3) return null;
+  const n = mv.length;
+  const share = f => Math.round(mv.filter(f).length / n * 100);
+  const f = {
+    km: t.km, minutes: Math.round((t.duration_s || 0) / 60), avg_kmh: t.avg_speed, l100: t.km > 1 && t.fuel_used_l ? round(t.fuel_used_l / t.km * 100, 1) : null,
+    high_rpm_pct: share(p => p.rpm > 3500), heavy_throttle_pct: share(p => p.thr >= 70), brake_hard: series.filter(p => p.brake >= 40).length,
+    low_gear_pct: share(p => p.spd >= 70 && p.gear && p.gear < 6 && p.rpm > 2600), idle_samples: series.filter(p => p.spd === 0 && p.rpm > 0).length,
+    over_125_pct: share(p => p.spd > 125), cruise_rpm: stats && stats.cruise_rpm, cold_revs: stats && stats.cold_revs, warm_min: stats && stats.warm_min,
+    samples: series.length
+  };
+  // Mismo tipo de viaje antes (km parecidos y velocidad media parecida): ¿has gastado más o menos de lo normal?
+  const { results: sim } = await env.DB.prepare('SELECT km, fuel_used_l FROM trips WHERE id != ? AND COALESCE(track, 0) = 0 AND COALESCE(ghost, 0) = 0 AND km BETWEEN ? AND ? AND avg_speed BETWEEN ? AND ? AND fuel_used_l > 0 AND start_ts > ?')
+    .bind(t.id, t.km * 0.6, t.km * 1.6 + 2, (t.avg_speed || 40) - 12, (t.avg_speed || 40) + 12, Date.now() - 180 * 864e5).all();
+  if (sim.length >= 3) { const L = sim.reduce((a, x) => a + x.fuel_used_l, 0), K = sim.reduce((a, x) => a + x.km, 0); f.usual_l100 = round(L / K * 100, 1); f.similar_trips = sim.length; }
+  let sc = 100 - f.high_rpm_pct * 0.5 - f.heavy_throttle_pct * 0.4 - Math.min(20, f.brake_hard * 4) - Math.min(15, f.low_gear_pct * 0.3) - Math.min(10, f.idle_samples * 2) - Math.min(10, f.over_125_pct * 0.3) - (f.cold_revs ? 10 : 0);
+  if (f.usual_l100 && f.l100) sc += Math.max(-10, Math.min(10, (f.usual_l100 - f.l100) / f.usual_l100 * 40));
+  f.score = Math.max(0, Math.min(100, Math.round(sc)));
+  return f;
+}
+async function coachTrip(env, id, regen) {
+  const key = 'coach_' + id;
+  const c = await kvJson(env, key);
+  if (c && c.tips && !regen) return c;
+  const t = await env.DB.prepare('SELECT * FROM trips WHERE id = ?').bind(id).first();
+  if (!t) throw httpError('Trayecto no encontrado', 404);
+  if (t.ghost || t.track) return { id, none: t.ghost ? 'Sin datos de este trayecto' : 'En circuito no se dan consejos de ahorro' };
+  const f = c && c.facts && !regen ? c.facts : await coachFacts(env, t);
+  if (!f) return { id, none: 'Pocos datos para dar consejos (el coche mandó muy pocas lecturas)' };
+  let tips = null;
+  const txt = await aiText(env, [
+    { role: 'system', content: `Eres un instructor de conducción eficiente y segura. El coche es un ${CAR_LABEL} (${CAR_MODEL || 'gasolina'}, 6 marchas${CAR_HP ? ', ' + CAR_HP + ' CV' : ''}). Con los datos medidos de un viaje, da 2 o 3 consejos concretos en español, cada uno en una línea que empiece por "- ", con números de los datos. Si algo se hizo bien, dilo en uno de ellos. No inventes datos que no estén. Nada de saludos. Las lecturas son cada ~2 minutos, así que habla de tendencias, no de momentos exactos.` },
+    { role: 'user', content: JSON.stringify(f) }
+  ], 260).catch(() => null);
+  if (txt) tips = txt.split('\n').map(x => x.replace(/^[-•*\d.\s]+/, '').trim()).filter(x => x.length > 8).slice(0, 3);
+  if (!tips || !tips.length) {
+    tips = [];
+    if (f.high_rpm_pct > 20) tips.push(`El ${f.high_rpm_pct} % del tiempo ibas por encima de 3.500 rpm: cambiar antes de marcha ahorra.`);
+    if (f.low_gear_pct > 10) tips.push(`A más de 70 km/h ibas a menudo en una marcha corta: en 6ª gastarías menos.`);
+    if (f.brake_hard) tips.push(`${f.brake_hard} frenada${f.brake_hard > 1 ? 's' : ''} fuerte${f.brake_hard > 1 ? 's' : ''}: anticipar y soltar gas antes ahorra frenos y gasolina.`);
+    if (f.cold_revs) tips.push(`Subiste a ${f.cold_revs.rpm} rpm con el motor a ${f.cold_revs.temp} °C: mejor esperar a que se caliente.`);
+    if (!tips.length) tips.push('Conducción suave: sin revoluciones altas ni frenadas fuertes.');
+  }
+  const out = { id, score: f.score, tips, facts: f, at: Date.now() };
+  await env.DB.prepare('INSERT OR REPLACE INTO kv VALUES (?, ?)').bind(key, JSON.stringify(out)).run();
+  return out;
+}
+// Nota por semanas (las que falten se calculan sin IA, como mucho 12 por vez)
+async function coachTrend(env) {
+  const { results: tr } = await env.DB.prepare('SELECT * FROM trips WHERE start_ts > ? AND COALESCE(track, 0) = 0 AND COALESCE(ghost, 0) = 0 AND km >= 2 ORDER BY start_ts DESC').bind(Date.now() - 56 * 864e5).all();
+  const { results: kc } = await env.DB.prepare("SELECT k, v FROM kv WHERE k LIKE 'coach_%'").all();
+  const have = {}; for (const x of kc) { try { have[x.k] = JSON.parse(x.v); } catch (e) {} }
+  let made = 0;
+  for (const t of tr) {
+    if (have['coach_' + t.id] || made >= 12) continue;
+    const f = await coachFacts(env, t); made++;
+    const o = { id: t.id, score: f ? f.score : null, facts: f, at: Date.now() };
+    have['coach_' + t.id] = o;
+    await env.DB.prepare('INSERT OR REPLACE INTO kv VALUES (?, ?)').bind('coach_' + t.id, JSON.stringify(o)).run();
+  }
+  const wk = ts => { const d = new Date(ts + tzOff(ts)); d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7)); return d.toISOString().slice(0, 10); };
+  const weeks = {};
+  for (const t of tr) { const c = have['coach_' + t.id]; if (!c || c.score == null) continue; const w = wk(t.start_ts); (weeks[w] = weeks[w] || { week: w, n: 0, km: 0, sum: 0 }); weeks[w].n++; weeks[w].km += t.km; weeks[w].sum += c.score * t.km; }
+  const list = Object.values(weeks).map(w => ({ week: w.week, trips: w.n, score: Math.round(w.sum / w.km) })).sort((a, b) => a.week.localeCompare(b.week));
+  const last = list[list.length - 1], prev = list[list.length - 2];
+  return { weeks: list, score: last ? last.score : null, prev: prev ? prev.score : null, pending: tr.filter(t => !have['coach_' + t.id]).length };
+}
+
+// Factura del taller por foto: gasto + qué mantenimientos se hicieron (para marcarlos hechos)
+async function readInvoice(env, body) {
+  const img = String(body.image || '');
+  if (!/^data:image\/(jpeg|png|webp);base64,/.test(img) || img.length > 5e6) throw httpError('La foto no es válida', 400);
+  if (!env.AI) throw httpError('El lector de fotos no está activo', 503);
+  const { results: mt } = await env.DB.prepare('SELECT id, name FROM maintenance ORDER BY id').all();
+  const prompt = 'Es la foto de una factura u orden de reparación de un taller de coches en España. Devuelve SOLO un JSON así: ' +
+    '{"total": total con IVA en euros (número), "date": "AAAA-MM-DD", "km": kilómetros del coche que ponga la factura (número o null), "shop": nombre del taller, ' +
+    '"lines": [{"desc": concepto corto en español, "eur": importe (número o null)}] (como mucho 12, las principales), ' +
+    '"done": lista con los nombres EXACTOS de esta lista que se hicieron según la factura: ' + JSON.stringify(mt.map(m => m.name)) + ', ' +
+    '"next_km": km del próximo servicio si la factura lo indica (o null), "next_date": "AAAA-MM-DD" o null, "summary": resumen de 3 a 8 palabras}. Si algo no se ve, null. Punto decimal.';
+  const txt = await aiVision(env, prompt, img, 700);
+  const v = aiJson(txt);
+  if (!v) throw httpError('No he podido leer la factura, prueba con otra foto más recta y con luz', 502);
+  const total = Number(String(v.total ?? '').replace(',', '.'));
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(String(v.date || '')) && Math.abs(Date.parse(v.date) - Date.now()) < 400 * 864e5 ? v.date : new Date().toISOString().slice(0, 10);
+  const odo = await currentOdo(env);
+  const km = Number(v.km) > 1000 && (!odo || Number(v.km) <= odo + 50) ? Math.round(Number(v.km)) : null;
+  const done = (Array.isArray(v.done) ? v.done : []).map(n => mt.find(m => m.name.toLowerCase() === String(n).toLowerCase())).filter(Boolean);
+  const lines = (Array.isArray(v.lines) ? v.lines : []).slice(0, 12).map(l => ({ desc: String(l.desc || '').slice(0, 60), eur: Number(l.eur) > 0 ? round(Number(l.eur), 2) : null })).filter(l => l.desc);
+  const shop = v.shop ? titleCase(String(v.shop).slice(0, 40)) : null;
+  return { total: total > 0 && total < 20000 ? round(total, 2) : null, date, km, km_now: odo, shop, lines, done: done.map(m => ({ id: m.id, name: m.name })),
+    next_km: Number(v.next_km) > 1000 ? Math.round(Number(v.next_km)) : null, next_date: /^\d{4}-\d{2}-\d{2}$/.test(String(v.next_date || '')) ? v.next_date : null,
+    desc: String(v.summary || (lines[0] && lines[0].desc) || 'Taller').slice(0, 50) + (shop ? ' · ' + shop : '') };
+}
+async function maintDone(env, b) {
+  const ids = (Array.isArray(b.ids) ? b.ids : []).map(Number).filter(Boolean);
+  const km = Number(b.km) > 0 ? Math.round(Number(b.km)) : await currentOdo(env);
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(b.date || '') ? b.date : new Date().toISOString().slice(0, 10);
+  for (const id of ids) await env.DB.prepare('UPDATE maintenance SET last_km = ?, last_date = ? WHERE id = ?').bind(km, date, id).run();
+  return listMaint(env);
+}
+
+// Avisos explicados: qué significa, lo urgente que es y qué hacer (se guarda por tipo de aviso)
+async function explainAlert(env, b) {
+  const text = String(b.text || '').slice(0, 200);
+  if (!text) throw httpError('Falta el aviso', 400);
+  const norm = text.replace(/\d+([.,]\d+)?/g, '#').toLowerCase();
+  let h = 0; for (const ch of norm) h = (h * 31 + ch.charCodeAt(0)) | 0;
+  const key = 'alertx_' + (h >>> 0).toString(36);
+  const c = await kvJson(env, key);
+  if (c && Date.now() - c.at < 60 * 864e5) return c;
+  const txt = await aiText(env, [
+    { role: 'system', content: `Eres un mecánico que explica avisos del coche a su dueño, en español claro. Coche: ${CAR_LABEL} (${CAR_MODEL || 'gasolina'}). Devuelve SOLO un JSON: {"urgency": "alta"|"media"|"baja", "what": qué significa en 1-2 frases, "todo": [2 o 3 pasos concretos], "short": qué hacer en menos de 70 caracteres}. Sin alarmismo, pero si hay riesgo para la seguridad dilo.` },
+    { role: 'user', content: text }
+  ], 300).catch(() => null);
+  const v = aiJson(txt) || {};
+  const out = { text, urgency: ['alta', 'media', 'baja'].includes(v.urgency) ? v.urgency : 'media', what: String(v.what || '').slice(0, 400) || null,
+    todo: (Array.isArray(v.todo) ? v.todo : []).map(x => String(x).slice(0, 160)).slice(0, 3), short: String(v.short || '').slice(0, 90) || null, at: Date.now() };
+  if (out.what) await env.DB.prepare('INSERT OR REPLACE INTO kv VALUES (?, ?)').bind(key, JSON.stringify(out)).run();
+  return out;
+}
+
+// Voz → texto (cuando el móvil no puede reconocer la voz por sí mismo)
+async function transcribe(env, b) {
+  if (!env.AI) throw httpError('La IA no está activa', 503);
+  const audio = String(b.audio || '').replace(/^data:[^,]+,/, '');
+  if (!audio || audio.length > 6e6) throw httpError('El audio no es válido', 400);
+  for (const model of ['@cf/openai/whisper-large-v3-turbo', '@cf/openai/whisper']) {
+    try {
+      const out = model.includes('turbo') ? await env.AI.run(model, { audio, language: 'es' })
+        : await env.AI.run(model, { audio: [...Uint8Array.from(atob(audio), c => c.charCodeAt(0))] });
+      const t = out && (out.text || (out.transcription_info && out.text));
+      if (t && String(t).trim()) return { text: String(t).trim() };
+    } catch (e) { console.error('voz', model, e); }
+  }
+  throw httpError('No he entendido el audio', 502);
+}
+
+// En marcha: a dónde vas seguramente (según el día y la hora), cuándo llegas y si vas más lento de lo normal
+async function driveNow(env) {
+  const st = await loadState(env);
+  if (!st.trip) return { driving: false };
+  const t0 = st.trip.start_ts, start = st.trip.start || (st.trip.pts && st.trip.pts[0]);
+  if (!start) return { driving: true };
+  const ck = 'pred_' + t0;
+  let pred = await kvJson(env, ck);
+  if (!pred) {
+    const places = await getPlaces(env);
+    const { results } = await env.DB.prepare('SELECT start_ts, end_ts, duration_s, start_lat, start_lon, end_lat, end_lon FROM trips WHERE COALESCE(ghost, 0) = 0 AND COALESCE(track, 0) = 0 AND start_ts > ? AND end_lat IS NOT NULL').bind(Date.now() - 180 * 864e5).all();
+    const lh = ts => { const d = new Date(ts + tzOff(ts)); return { h: d.getUTCHours() + d.getUTCMinutes() / 60, we: [0, 6].includes(d.getUTCDay()) }; };
+    const now = lh(t0);
+    const cand = results.filter(x => distKm(x.start_lat, x.start_lon, start[0], start[1]) < 0.4);
+    const score = {};
+    for (const x of cand) {
+      const w = lh(x.start_ts); const dh = Math.min(Math.abs(w.h - now.h), 24 - Math.abs(w.h - now.h));
+      if (dh > 2) continue;
+      const wt = (w.we === now.we ? 1 : 0.4) * (1 - dh / 2.5);
+      const name = placeAt(x.end_lat, x.end_lon, places) || (x.end_lat.toFixed(3) + ',' + x.end_lon.toFixed(3));
+      const s = score[name] = score[name] || { name, w: 0, n: 0, durs: [], lat: x.end_lat, lon: x.end_lon };
+      s.w += wt; s.n++; s.durs.push(x.duration_s || 0);
+    }
+    const all = Object.values(score), tot = all.reduce((a, x) => a + x.w, 0);
+    const best = all.sort((a, b) => b.w - a.w)[0];
+    if (best && best.n >= 2 && best.w / tot >= 0.45) {
+      best.durs.sort((a, b) => a - b);
+      const med = best.durs[Math.floor(best.durs.length / 2)];
+      pred = { to: /^-?\d/.test(best.name) ? await geoName(env, best.lat, best.lon).catch(() => null) || 'tu destino habitual' : best.name, prob: Math.round(best.w / tot * 100), usual_min: Math.round(med / 60), n: best.n, lat: best.lat, lon: best.lon };
+    } else pred = { none: true };
+    await env.DB.prepare('INSERT OR REPLACE INTO kv VALUES (?, ?)').bind(ck, JSON.stringify(pred)).run();
+  }
+  if (pred.none) return { driving: true, start_ts: t0 };
+  const el = Math.round((Date.now() - t0) / 60e3);
+  const eta = t0 + pred.usual_min * 60e3;
+  const late = el > pred.usual_min + 4 ? el - pred.usual_min : 0;
+  return { driving: true, start_ts: t0, ...pred, eta, elapsed_min: el, late_min: late };
+}
+
+// Previsión de gastos: este mes y los próximos 12 meses a tu ritmo
+async function forecast(env) {
+  const now = Date.now(), D = 864e5;
+  const kpd = await kmPerDay(env) || 0;
+  const price = await priceFinder(env);
+  const p = price(now);
+  const q = await env.DB.prepare('SELECT SUM(fuel_used_l) l, SUM(km) km FROM trips WHERE start_ts > ? AND COALESCE(track, 0) = 0 AND fuel_used_l > 0').bind(now - 90 * D).first();
+  const l100 = q && q.km > 100 ? q.l / q.km * 100 : 8;
+  const loc = new Date(now + tzOff(now));
+  const y = loc.getUTCFullYear(), m = loc.getUTCMonth();
+  const ms = Date.UTC(y, m, 1) - tzOff(now), me = Date.UTC(y, m + 1, 1) - tzOff(now);
+  const sp = await env.DB.prepare('SELECT SUM(km) km, SUM(fuel_used_l) l FROM trips WHERE start_ts >= ? AND start_ts < ?').bind(ms, now).first();
+  const daysLeft = (me - now) / D;
+  const month = { km_so_far: Math.round(sp.km || 0), eur_so_far: round((sp.l || 0) * p, 0), km_end: Math.round((sp.km || 0) + kpd * daysLeft), eur_end: round(((sp.l || 0) + kpd * daysLeft * l100 / 100) * p, 0) };
+  const kmYear = Math.round(kpd * 365);
+  const fuelYear = round(kmYear * l100 / 100 * p, 0);
+  // Lo que toca en los próximos 12 meses: mantenimientos por fecha estimada y fechas fijas, con el importe de la última vez
+  const exps = await rawExpenses(env);
+  const lastCost = words => { const e = exps.filter(x => words.some(w => (x.desc + ' ' + x.cat).toLowerCase().includes(w))).sort((a, b) => String(b.date).localeCompare(String(a.date)))[0]; return e ? Number(e.eur) : null; };
+  const items = [];
+  try { for (const i of (await listMaint(env)).items) if (i.eta && Date.parse(i.eta) - now < 365 * D) items.push({ name: i.name, date: i.eta, eur: lastCost(i.name.toLowerCase().split(/\s+/).filter(w => w.length > 3)) }); } catch (e) {}
+  try { for (const d of (await listDeadlines(env)).items) if (d.date && d.days != null && d.days >= 0 && d.days < 365) items.push({ name: d.name, date: d.date, eur: lastCost(d.name.toLowerCase().split(/\s+/).filter(w => w.length > 2)) }); } catch (e) {}
+  items.sort((a, b) => a.date.localeCompare(b.date));
+  const known = items.reduce((a, x) => a + (x.eur || 0), 0);
+  return { km_per_day: kpd, l100: round(l100, 1), price: round(p, 3), month, year: { km: kmYear, fuel_eur: fuelYear, items, items_eur: round(known, 0), total_eur: round(fuelYear + known, 0), unpriced: items.filter(x => x.eur == null).length } };
+}
+
 async function pathBackfill(env) {
+  try { await ghostFill(env); } catch (e) { console.error('trayectos sin datos', e); }
   if (!(await env.DB.prepare("SELECT 1 FROM kv WHERE k = 'stale_v1'").first())) { // viajes que empezaban con una posición vieja
     await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('stale_v1', '1')").run();
     const { results } = await env.DB.prepare('SELECT id, points FROM trips WHERE COALESCE(track, 0) = 0').all();
@@ -3717,12 +4124,13 @@ function maintStatus(i, odo, now) {
   return out;
 }
 
-// km al día: media de los últimos 30 días (mínimo 7 días de cuenta para no exagerar con un viaje largo)
+// km al día: media de los últimos 90 días
 async function kmPerDay(env) {
   const now = Date.now();
-  const r = await env.DB.prepare('SELECT MIN(ts) t0, MIN(odometer) o0, MAX(odometer) o1 FROM snapshots WHERE ts > ? AND odometer IS NOT NULL').bind(now - 30 * 86400e3).first();
+  // 90 días (o lo que haya, mínimo 14): un viaje largo puntual no adelanta todas las fechas del taller
+  const r = await env.DB.prepare('SELECT MIN(ts) t0, MIN(odometer) o0, MAX(odometer) o1 FROM snapshots WHERE ts > ? AND odometer IS NOT NULL').bind(now - 90 * 86400e3).first();
   if (!r || r.o0 == null) return null;
-  const days = Math.max(7, (now - r.t0) / 86400e3);
+  const days = Math.max(14, (now - r.t0) / 86400e3);
   return round((r.o1 - r.o0) / days, 1);
 }
 // Vida del aceite: km por cada 1 % que baja, con los cambios de % vistos (hacen falta al menos 2)
